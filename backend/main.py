@@ -30,16 +30,17 @@ from scale_layer import Scale
 
 app = FastAPI()
 
-# Spotify Configuration
+# API Configuration
 SPOTIFY_CLIENT_ID = "33f3780608f74862bdaa9aada3047234"
 SPOTIFY_CLIENT_SECRET = "569c754711a24d2980a9f632ce1fef56"
+TMDB_API_KEY = "e21ea2e0"
+GOOGLE_PLACES_API_KEY = "AIzaSyCX-yRkc5ztM3zDCG4cIcX33hIrJZWZA4Q"
+
 spotify_token = None
 spotify_token_expires = None
 
-# Load model once on startup with custom object scope
+# Load model once on startup
 MODEL_PATH = os.path.join(os.getcwd(), "Emotion_det_recommend-master", "Facial-Expression-Prediction-1.0", "emotion_detection_model.h5")
-print(f"Attempting to load model from: {MODEL_PATH}")
-print(f"Model file exists: {os.path.exists(MODEL_PATH)}")
 
 model = None
 face_cascade = None
@@ -47,17 +48,15 @@ face_cascade = None
 try:
     with custom_object_scope({'Scale': Scale}):
         model = load_model(MODEL_PATH)
-        print(f"Model input shape: {model.input_shape}")
-        print(f"Model output shape: {model.output_shape}")
+        logger.info(f"Model loaded successfully. Input shape: {model.input_shape}")
     
-    # Load face cascade classifier
     cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
     face_cascade = cv2.CascadeClassifier(cascade_path)
     
     if face_cascade.empty():
         logger.error("Failed to load face cascade classifier")
     else:
-        logger.info("Successfully loaded face cascade classifier")
+        logger.info("Successfully loaded Haar Cascade classifier")
         
 except Exception as e:
     logger.error(f"Error loading model or cascade: {e}")
@@ -65,7 +64,18 @@ except Exception as e:
 # Emotion labels
 EMOTION_LABELS = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
 
-# Music recommendations based on emotions
+# Emotion colors (BGR for OpenCV)
+EMOTION_COLORS = {
+    'Angry': (0, 0, 255),
+    'Disgust': (0, 128, 0),
+    'Fear': (128, 0, 128),
+    'Happy': (0, 255, 0),
+    'Sad': (255, 0, 0),
+    'Surprise': (0, 255, 255),
+    'Neutral': (128, 128, 128)
+}
+
+# Music recommendations
 MUSIC_RECOMMENDATIONS = {
     'happy': {
         'english': ['upbeat', 'pop', 'dance', 'happy', 'party', 'energetic'],
@@ -73,7 +83,7 @@ MUSIC_RECOMMENDATIONS = {
     },
     'sad': {
         'english': ['uplifting', 'motivational', 'inspirational', 'feel good', 'positive'],
-        'hindi': ['bollywood motivational', 'hindi inspirational', 'bollywood upbeat', 'hindi feel good']
+        'hindi': ['bollywood motivational', 'hindi inspirational', 'bollywood upbeat']
     },
     'angry': {
         'english': ['chill', 'relaxing', 'meditation', 'ambient', 'calm'],
@@ -81,7 +91,7 @@ MUSIC_RECOMMENDATIONS = {
     },
     'fear': {
         'english': ['comfort', 'peaceful', 'soft', 'soothing', 'reassuring'],
-        'hindi': ['hindi peaceful', 'bollywood soft', 'hindi devotional', 'classical indian']
+        'hindi': ['hindi peaceful', 'bollywood soft', 'hindi devotional']
     },
     'surprise': {
         'english': ['exciting', 'adventure', 'epic', 'dynamic'],
@@ -97,18 +107,37 @@ MUSIC_RECOMMENDATIONS = {
     }
 }
 
+# Movie genre mappings based on emotion
+MOVIE_GENRES = {
+    'happy': [35, 10751, 16],  # Comedy, Family, Animation
+    'sad': [18, 10749],  # Drama, Romance
+    'angry': [35, 12, 10751],  # Comedy, Adventure, Family
+    'fear': [35, 10751, 16],  # Comedy, Family, Animation
+    'surprise': [878, 14, 12],  # Sci-Fi, Fantasy, Adventure
+    'disgust': [35, 10402],  # Comedy, Music
+    'neutral': [28, 12, 878]  # Action, Adventure, Sci-Fi
+}
+
+# Place types based on emotion
+PLACE_TYPES = {
+    'happy': ['amusement_park', 'shopping_mall', 'night_club', 'bar'],
+    'sad': ['park', 'cafe', 'spa', 'library'],
+    'angry': ['spa', 'gym', 'park', 'art_gallery'],
+    'fear': ['cafe', 'library', 'museum', 'park'],
+    'surprise': ['amusement_park', 'tourist_attraction', 'casino', 'zoo'],
+    'disgust': ['spa', 'cafe', 'park', 'restaurant'],
+    'neutral': ['restaurant', 'movie_theater', 'shopping_mall', 'cafe']
+}
+
 async def get_spotify_token():
-    """Get Spotify access token using client credentials"""
+    """Get Spotify access token"""
     global spotify_token, spotify_token_expires
     
-    # Check if token is still valid
     if spotify_token and spotify_token_expires and datetime.now() < spotify_token_expires:
         return spotify_token
     
     url = "https://accounts.spotify.com/api/token"
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded"
-    }
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
     data = {
         "grant_type": "client_credentials",
         "client_id": SPOTIFY_CLIENT_ID,
@@ -122,7 +151,7 @@ async def get_spotify_token():
         
         spotify_token = token_data["access_token"]
         expires_in = token_data["expires_in"]
-        spotify_token_expires = datetime.now() + timedelta(seconds=expires_in - 300)  # 5 min buffer
+        spotify_token_expires = datetime.now() + timedelta(seconds=expires_in - 300)
         
         logger.info("Successfully obtained Spotify token")
         return spotify_token
@@ -131,8 +160,8 @@ async def get_spotify_token():
         logger.error(f"Error getting Spotify token: {e}")
         return None
 
-async def search_spotify_music(emotion, language='english', limit=10):
-    """Search for music based on emotion and language preference"""
+async def search_spotify_music(emotion, language='english', limit=10, offset=0):
+    """Search for music based on emotion and language"""
     try:
         token = await get_spotify_token()
         if not token:
@@ -140,8 +169,6 @@ async def search_spotify_music(emotion, language='english', limit=10):
         
         emotion_lower = emotion.lower()
         search_terms = MUSIC_RECOMMENDATIONS.get(emotion_lower, {}).get(language, ['popular'])
-        
-        # Pick a random search term for variety
         search_term = random.choice(search_terms)
         
         url = "https://api.spotify.com/v1/search"
@@ -153,7 +180,8 @@ async def search_spotify_music(emotion, language='english', limit=10):
             "q": search_term,
             "type": "track",
             "limit": limit,
-            "market": "IN"  # Indian market for better Hindi results
+            "offset": offset,
+            "market": "IN"
         }
         
         response = requests.get(url, headers=headers, params=params)
@@ -179,10 +207,96 @@ async def search_spotify_music(emotion, language='english', limit=10):
         logger.error(f"Error searching Spotify: {e}")
         return []
 
-# Allow CORS for frontend localhost
+async def search_tmdb_movies(emotion, limit=10, page=1):
+    """Search for movies based on emotion using TMDB"""
+    try:
+        emotion_lower = emotion.lower()
+        genres = MOVIE_GENRES.get(emotion_lower, [28])
+        genre_id = random.choice(genres)
+        
+        # Use discover endpoint for better results
+        url = "https://api.themoviedb.org/3/discover/movie"
+        params = {
+            "api_key": TMDB_API_KEY,
+            "with_genres": genre_id,
+            "sort_by": "popularity.desc",
+            "page": page,
+            "language": "en-US"
+        }
+        
+        response = requests.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+        
+        movies = []
+        for movie in data.get("results", [])[:limit]:
+            movies.append({
+                "id": movie["id"],
+                "title": movie["title"],
+                "overview": movie["overview"],
+                "poster_path": f"https://image.tmdb.org/t/p/w500{movie['poster_path']}" if movie.get("poster_path") else None,
+                "release_date": movie.get("release_date", "N/A"),
+                "vote_average": movie.get("vote_average", 0),
+                "genre_ids": movie.get("genre_ids", [])
+            })
+        
+        logger.info(f"Found {len(movies)} movies for emotion: {emotion}")
+        return movies
+        
+    except Exception as e:
+        logger.error(f"Error searching TMDB: {e}")
+        return []
+
+async def search_nearby_places(emotion, latitude, longitude, radius=5000):
+    """Search for nearby places based on emotion and location"""
+    try:
+        emotion_lower = emotion.lower()
+        place_types = PLACE_TYPES.get(emotion_lower, ['restaurant'])
+        place_type = random.choice(place_types)
+        
+        url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
+        params = {
+            "location": f"{latitude},{longitude}",
+            "radius": radius,
+            "type": place_type,
+            "key": GOOGLE_PLACES_API_KEY
+        }
+        
+        response = requests.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+        
+        places = []
+        for place in data.get("results", [])[:10]:
+            photo_reference = None
+            if place.get("photos"):
+                photo_reference = place["photos"][0].get("photo_reference")
+            
+            photo_url = None
+            if photo_reference:
+                photo_url = f"https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photoreference={photo_reference}&key={GOOGLE_PLACES_API_KEY}"
+            
+            places.append({
+                "place_id": place["place_id"],
+                "name": place["name"],
+                "address": place.get("vicinity", ""),
+                "rating": place.get("rating", 0),
+                "photo_url": photo_url,
+                "types": place.get("types", []),
+                "location": place.get("geometry", {}).get("location", {})
+            })
+        
+        logger.info(f"Found {len(places)} places for emotion: {emotion}")
+        return places
+        
+    except Exception as e:
+        logger.error(f"Error searching places: {e}")
+        return []
+
+# CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # More permissive for testing
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -191,62 +305,64 @@ app.add_middleware(
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-def preprocess_face(face_img):
-    """Preprocess face image for emotion prediction"""
-    try:
-        # Resize to model input size
-        face_img = cv2.resize(face_img, (48, 48))
-        
-        # Convert to grayscale if not already
-        if len(face_img.shape) == 3:
-            face_img = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY)
-        
-        # Normalize pixel values
-        face_img = face_img.astype('float32') / 255.0
-        
-        # Add channel and batch dimensions
-        face_img = np.expand_dims(face_img, axis=-1)  # Add channel dimension
-        face_img = np.expand_dims(face_img, axis=0)   # Add batch dimension
-        
-        return face_img
-    except Exception as e:
-        logger.error(f"Error in preprocessing: {e}")
-        return None
-
 def detect_faces_and_emotions(image_cv):
     """Detect faces and predict emotions"""
-    if model is None:
-        logger.error("Model not loaded")
+    if model is None or face_cascade is None:
+        logger.error("Model or face cascade not loaded")
         return []
+    
     try:
         gray = cv2.cvtColor(image_cv, cv2.COLOR_BGR2GRAY)
-        face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
+        
+        faces = face_cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=5,
+            minSize=(30, 30),
+            flags=cv2.CASCADE_SCALE_IMAGE
+        )
+        
+        logger.info(f"Detected {len(faces)} faces")
+        
         results = []
         for (x, y, w, h) in faces:
-            face_img = image_cv[y:y+h, x:x+w]
-            face_img = cv2.resize(face_img, (48, 48))
-            face_img = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY)
-            face_img = face_img.astype('float32') / 255.0
-            face_img = np.expand_dims(face_img, axis=-1)
-            face_img = np.expand_dims(face_img, axis=0)
-            preds = model.predict(face_img)
-            emotion_idx = np.argmax(preds)
-            emotion_label = EMOTION_LABELS[emotion_idx]
-            confidence = float(preds[0][emotion_idx])
-            results.append({
-                "box": {"x": int(x), "y": int(y), "w": int(w), "h": int(h)},
-                "emotion": emotion_label,
-                "confidence": confidence
-            })
+            face_img = gray[y:y+h, x:x+w]
+            
+            if face_img.size == 0:
+                continue
+            
+            try:
+                face_img_resized = cv2.resize(face_img, (48, 48))
+                face_img_resized = face_img_resized.astype('float32') / 255.0
+                face_img_resized = np.expand_dims(face_img_resized, axis=-1)
+                face_img_resized = np.expand_dims(face_img_resized, axis=0)
+                
+                predictions = model.predict(face_img_resized, verbose=0)
+                emotion_idx = np.argmax(predictions[0])
+                emotion_label = EMOTION_LABELS[emotion_idx]
+                confidence = float(predictions[0][emotion_idx])
+                
+                logger.info(f"Detected: {emotion_label} ({confidence:.3f})")
+                
+                results.append({
+                    "box": {"x": int(x), "y": int(y), "w": int(w), "h": int(h)},
+                    "emotion": emotion_label,
+                    "confidence": confidence
+                })
+                
+            except Exception as e:
+                logger.error(f"Error processing face: {e}")
+                continue
+        
         return results
+        
     except Exception as e:
-        logger.error(f"Error in face detection and emotion prediction: {e}")
+        logger.error(f"Error in face detection: {e}")
         return []
 
 @app.get("/")
 async def root():
-    return {"message": "Emotion Detection API with Spotify Integration is running"}
+    return {"message": "Emotion Detection API is running"}
 
 @app.get("/health")
 async def health_check():
@@ -257,33 +373,25 @@ async def health_check():
         "spotify_ready": await get_spotify_token() is not None
     }
 
-@app.post("/upload/image")
-async def upload_image(file: UploadFile = File(...)):
-    if not file.content_type.startswith("image/"):
-        return JSONResponse(status_code=400, content={"message": "File is not an image."})
-    
-    file_location = os.path.join(UPLOAD_DIR, file.filename)
-    try:
-        with open(file_location, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        return {"filename": file.filename, "message": "Image uploaded successfully."}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"message": f"Failed to upload image: {e}"})
-
 @app.post("/detect_emotion")
 async def detect_emotion(file: UploadFile = File(...)):
     if not file.content_type.startswith("image/"):
         return JSONResponse(status_code=400, content={"message": "File is not an image."})
     if model is None:
         raise HTTPException(status_code=500, detail="Model not loaded")
+    
     file_location = os.path.join(UPLOAD_DIR, file.filename)
+    
     try:
         with open(file_location, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
+        
         image_cv = cv2.imread(file_location)
         if image_cv is None:
-            return JSONResponse(status_code=400, content={"message": "Failed to read image with OpenCV."})
+            return JSONResponse(status_code=400, content={"message": "Failed to read image."})
+        
         results = detect_faces_and_emotions(image_cv)
+        
         if results:
             best_face = max(results, key=lambda x: x['confidence'])
             final_result = [best_face]
@@ -293,86 +401,107 @@ async def detect_emotion(file: UploadFile = File(...)):
                 "emotion": "Neutral",
                 "confidence": 1.0
             }]
-        return {"faces": final_result}
+        
+        return {
+            "faces": final_result,
+            "all_faces": results,
+            "total_faces": len(results)
+        }
+        
     except Exception as e:
         logger.error(f"Error processing image: {e}")
-        return JSONResponse(status_code=500, content={"message": f"Error processing image: {e}"})
+        return JSONResponse(status_code=500, content={"message": f"Error: {e}"})
 
-@app.post("/recommend_music")
-async def recommend_music(request_data: dict):
-    """Get music recommendations based on detected emotion"""
+@app.post("/recommend")
+async def get_recommendations(request_data: dict):
+    """Get recommendations based on emotion and type"""
     try:
         emotion = request_data.get("emotion", "neutral")
+        rec_type = request_data.get("type", "music")  # music, movies, places
         language = request_data.get("language", "english")
+        latitude = request_data.get("latitude")
+        longitude = request_data.get("longitude")
+        page = request_data.get("page", 1)
+        offset = request_data.get("offset", 0)
         
         if emotion.lower() not in [e.lower() for e in EMOTION_LABELS]:
             return JSONResponse(status_code=400, content={"message": "Invalid emotion"})
         
-        if language not in ["english", "hindi"]:
-            return JSONResponse(status_code=400, content={"message": "Language must be 'english' or 'hindi'"})
+        results = {}
         
-        tracks = await search_spotify_music(emotion, language)
+        if rec_type == "music":
+            tracks = await search_spotify_music(emotion, language, limit=10, offset=offset)
+            results = {
+                "type": "music",
+                "emotion": emotion,
+                "language": language,
+                "items": tracks,
+                "total": len(tracks)
+            }
         
-        if not tracks:
-            return JSONResponse(status_code=404, content={"message": "No tracks found"})
+        elif rec_type == "movies":
+            movies = await search_tmdb_movies(emotion, limit=10, page=page)
+            results = {
+                "type": "movies",
+                "emotion": emotion,
+                "items": movies,
+                "total": len(movies)
+            }
         
-        return {
-            "emotion": emotion,
-            "language": language,
-            "tracks": tracks,
-            "total": len(tracks)
-        }
+        elif rec_type == "places":
+            if not latitude or not longitude:
+                return JSONResponse(status_code=400, content={"message": "Location required for places"})
+            
+            places = await search_nearby_places(emotion, latitude, longitude)
+            results = {
+                "type": "places",
+                "emotion": emotion,
+                "items": places,
+                "total": len(places)
+            }
+        
+        else:
+            return JSONResponse(status_code=400, content={"message": "Invalid recommendation type"})
+        
+        if not results.get("items"):
+            return JSONResponse(status_code=404, content={"message": "No recommendations found"})
+        
+        return results
         
     except Exception as e:
-        logger.error(f"Error in music recommendation: {e}")
-        return JSONResponse(status_code=500, content={"message": f"Error getting recommendations: {e}"})
-
-@app.post("/upload/video")
-async def upload_video(file: UploadFile = File(...)):
-    if not file.content_type.startswith("video/"):
-        return JSONResponse(status_code=400, content={"message": "File is not a video."})
-    
-    file_location = os.path.join(UPLOAD_DIR, file.filename)
-    try:
-        with open(file_location, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        return {"filename": file.filename, "message": "Video uploaded successfully."}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"message": f"Failed to upload video: {e}"})
+        logger.error(f"Error in recommendations: {e}")
+        return JSONResponse(status_code=500, content={"message": f"Error: {e}"})
 
 @app.websocket("/ws/capture")
 async def websocket_capture(websocket: WebSocket):
     await websocket.accept()
     logger.info("WebSocket connection established")
     
+    frame_count = 0
+    
     try:
         while True:
-            # Receive image data from frontend
             data = await websocket.receive_text()
+            frame_count += 1
             
             try:
-                # Parse base64 image data
                 if ',' in data:
                     header, encoded = data.split(",", 1)
                 else:
                     encoded = data
                 
-                # Decode base64 image
                 image_data = base64.b64decode(encoded)
                 image = Image.open(io.BytesIO(image_data)).convert('RGB')
                 
-                # Convert PIL image to OpenCV format
                 image_cv = np.array(image)
                 image_cv = cv2.cvtColor(image_cv, cv2.COLOR_RGB2BGR)
                 
-                # Detect faces and emotions
                 results = detect_faces_and_emotions(image_cv)
                 
-                # Send results back to frontend
                 response = {
                     "faces": results,
                     "total_faces": len(results),
-                    "timestamp": asyncio.get_event_loop().time()
+                    "frame_count": frame_count
                 }
                 
                 await websocket.send_text(json.dumps(response))

@@ -5,3 +5,6 @@ tensorflow
 pillow
 numpy
 opencv-python
+scikit-learn
+joblib
+xgboost
